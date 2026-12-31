@@ -1,0 +1,93 @@
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java
+deleted file mode 100644
+index 7ec822a..0000000
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java
++++ /dev/null
+@@ -1,48 +0,0 @@
+-package com.akshaykadam.pixelboard.extension.fonts;
+-
+-import android.content.Context;
+-import android.content.Intent;
+-
+-import com.akshaykadam.pixelboard.extension.R;
+-import com.akshaykadam.pixelboard.extension.settings.GboardPatchesSettingsContract;
+-import com.akshaykadam.pixelboard.extension.settings.GboardSettingsText;
+-
+-import java.util.Collections;
+-
+-/** The "Custom Fonts" row in PixelBoard settings. */
+-public final class GboardCustomFontsSettingsFeature
+-        implements GboardPatchesSettingsContract.Feature {
+-    private final String title;
+-    private final String summary;
+-    private final String badge;
+-
+-    public GboardCustomFontsSettingsFeature(Context context) {
+-        title = GboardSettingsText.get(context, R.string.gboard_patches_fonts_title);
+-        summary = GboardSettingsText.get(context, R.string.gboard_patches_fonts_summary);
+-        badge = GboardSettingsText.get(context, R.string.gboard_patches_header_badge);
+-    }
+-
+-    @Override
+-    public String getEntryTitle() {
+-        return title;
+-    }
+-
+-    @Override
+-    public String getEntrySummary() {
+-        return summary;
+-    }
+-
+-    @Override
+-    public void openRootEntry(GboardPatchesSettingsContract.FeatureHost host) {
+-        Context context = host.getContext();
+-        context.startActivity(new Intent(context, GboardCustomFontsActivity.class)
+-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+-    }
+-
+-    @Override
+-    public GboardPatchesSettingsContract.Screen buildScreen(
+-            GboardPatchesSettingsContract.FeatureHost host) {
+-        return new GboardPatchesSettingsContract.Screen(title, badge, title, summary,
+-                Collections.emptyList(), Collections.emptyList());
+-    }
+-}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
+index 62a3fcb..a19a8c8 100644
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsActivity.java
+@@ -3273,6 +3273,14 @@ public final class GboardPatchesSettingsActivity extends Activity
+                     }
+                 }));
+ 
++        uiRows.add(new GboardPatchesSettingsContract.NavigationRow(
++                text(R.string.gboard_patches_fonts_title),
++                text(R.string.gboard_patches_fonts_summary),
++                true,
++                () -> startActivity(new android.content.Intent(this,
++                        com.akshaykadam.pixelboard.extension.fonts
++                                .GboardCustomFontsActivity.class))));
++
+         List<GboardPatchesSettingsContract.Section> sections =
+                 new ArrayList<GboardPatchesSettingsContract.Section>();
+         sections.add(new GboardPatchesSettingsContract.Section(
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
+index 304d65f..8611b20 100644
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
+@@ -14,7 +14,6 @@ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
+ 
+-import com.akshaykadam.pixelboard.extension.fonts.GboardCustomFontsSettingsFeature;
+ import com.akshaykadam.pixelboard.extension.keyboard.GboardAiVoiceSettingsGroupFeature;
+ import com.akshaykadam.pixelboard.extension.updater.PixelBoardUpdateFeature;
+ 
+@@ -28,7 +27,6 @@ public final class GboardPatchesSettingsFeatureRegistry {
+         List<GboardPatchesSettingsContract.Feature> features =
+                 new ArrayList<GboardPatchesSettingsContract.Feature>();
+         addIfAvailable(context, features, new GboardAiVoiceSettingsGroupFeature(context));
+-        addIfAvailable(context, features, new GboardCustomFontsSettingsFeature(context));
+         addIfAvailable(context, features, new PixelBoardUpdateFeature(context));
+         return Collections.unmodifiableList(features);
+     }
