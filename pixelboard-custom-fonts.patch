@@ -1,0 +1,1326 @@
+diff --git a/docs/CUSTOM_FONTS.md b/docs/CUSTOM_FONTS.md
+new file mode 100644
+index 0000000..5460f18
+--- /dev/null
++++ b/docs/CUSTOM_FONTS.md
+@@ -0,0 +1,30 @@
++# Custom Fonts
++
++PixelBoard settings > Custom Fonts. Emoji and text fonts are stored, selected and applied separately.
++Restart the keyboard (button on that screen) after switching, because Gboard caches emoji bitmaps.
++
++## What changes
++| Surface | Text font | Emoji font |
++|---|---|---|
++| Key labels, suggestions, key popups (AutoCenterScaleTextView) | yes | yes, for emoji-only labels |
++| Emoji picker and other EmojiView grids | no | yes |
++| Toolbar menus, clipboard items, settings screens | no | no |
++| Other apps | no | no |
++
++## Limitations
++- Android offers keyboards no way to replace system fonts. Sent text is plain Unicode, drawn by the receiver.
++- The emoji list is Gboard's. A font cannot add new emoji to it.
++- An emoji the font lacks, or a sequence it has no ligature for, uses the default.
++- A label mixing words and emoji never uses the emoji font.
++- Formats: TTF, OTF, TTC (first face). No WOFF. Color formats depend on the Android version
++  (COLRv1 needs Android 13). A font whose glyphs Android cannot draw is rejected at import.
++- Limits: 256 MB per emoji font, 40 MB per text font.
++- If loading a font kills the process, the next start reverts to the default. A crash on a
++  single glyph later on is not caught by this.
++
++## To verify on a device
++- Build the bundle and patch each supported Gboard version (checked statically against 18.8.4 only).
++- Key labels, candidates and popups with a text font; then switch back to default.
++- Picker, skin-tone popup, ZWJ sequences and flags with an emoji font, including emoji that
++  EmojiCompat supplies.
++- Scrolling smoothness, restart, and first boot before unlock.
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/CustomFontStore.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/CustomFontStore.java
+new file mode 100644
+index 0000000..3ba2446
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/CustomFontStore.java
+@@ -0,0 +1,236 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.Typeface;
++import android.os.Build;
++import android.util.Log;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.util.Arrays;
++import java.util.List;
++
++/**
++ * Local storage for imported fonts. Emoji and text fonts use separate folders and
++ * preference keys, so neither selection can affect the other.
++ * Uses device-protected storage so the keyboard can read fonts before first unlock.
++ */
++final class CustomFontStore {
++    enum Kind {
++        EMOJI("emoji", 256L << 20), TEXT("text", 40L << 20);
++
++        final String id;
++        final long maxBytes;
++
++        Kind(String id, long maxBytes) {
++            this.id = id;
++            this.maxBytes = maxBytes;
++        }
++    }
++
++    static final class Loaded {
++        final Typeface typeface;
++        final FontFileInspector.Info info;
++
++        Loaded(Typeface typeface, FontFileInspector.Info info) {
++            this.typeface = typeface;
++            this.info = info;
++        }
++    }
++
++    private static final String TAG = "PixelBoardFonts";
++    private static final String PREFS = "pixelboard_custom_fonts";
++
++    private static final Loaded[] cache = new Loaded[2];
++    private static final boolean[] resolved = new boolean[2];
++
++    private CustomFontStore() {
++    }
++
++    private static Context storage(Context context) {
++        return Build.VERSION.SDK_INT >= 24 ? context.createDeviceProtectedStorageContext() : context;
++    }
++
++    private static SharedPreferences prefs(Context context) {
++        return storage(context).getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++    }
++
++    private static File directory(Context context, Kind kind) {
++        File dir = new File(storage(context).getFilesDir(), "pixelboard_fonts/" + kind.id);
++        if (!dir.isDirectory() && !dir.mkdirs()) {
++            Log.w(TAG, "Unable to create " + dir);
++        }
++        return dir;
++    }
++
++    static File[] list(Context context, Kind kind) {
++        File[] files = directory(context, kind).listFiles((dir, name) -> name.endsWith(".font"));
++        if (files == null) {
++            return new File[0];
++        }
++        Arrays.sort(files);
++        return files;
++    }
++
++    static String displayName(File font) {
++        String name = font.getName();
++        return name.substring(0, name.length() - ".font".length());
++    }
++
++    static String activeName(Context context, Kind kind) {
++        return prefs(context).getString("active_" + kind.id, null);
++    }
++
++    /** Validates and copies a font in. Call off the main thread. */
++    static File importFont(Context context, Kind kind, InputStream source, String fileName)
++            throws IOException {
++        File dir = directory(context, kind);
++        File temp = new File(dir, "import.tmp");
++        try {
++            long total = 0;
++            byte[] buffer = new byte[65536];
++            try (OutputStream out = new FileOutputStream(temp)) {
++                for (int read; (read = source.read(buffer)) != -1; ) {
++                    total += read;
++                    if (total > kind.maxBytes) {
++                        throw new IOException("Font is larger than "
++                                + (kind.maxBytes >> 20) + " MB");
++                    }
++                    out.write(buffer, 0, read);
++                }
++            }
++            verify(kind, temp);
++            String base = fileName == null ? "Font" : fileName.replaceAll("\\.[A-Za-z0-9]{1,5}$", "");
++            base = base.replaceAll("[^\\p{L}\\p{M}\\p{N} ._()-]", "_").trim();
++            if (base.isEmpty() || base.startsWith(".")) {
++                base = "Font";
++            }
++            base = base.substring(0, Math.min(base.length(), 60));
++            File target = new File(dir, base + ".font");
++            for (int i = 2; target.exists(); i++) {
++                target = new File(dir, base + " (" + i + ").font");
++            }
++            if (!temp.renameTo(target)) {
++                throw new IOException("Could not save the font");
++            }
++            return target;
++        } finally {
++            if (temp.exists() && !temp.delete()) {
++                Log.w(TAG, "Unable to delete temporary font");
++            }
++        }
++    }
++
++    /** Parses the file, asks Android to load it, and checks that it actually draws. */
++    static Loaded verify(Kind kind, File file) throws IOException {
++        FontFileInspector.Info info = FontFileInspector.inspect(file);
++        String sample;
++        if (kind == Kind.EMOJI) {
++            List<Integer> emoji = info.mappedPictographs();
++            if (emoji.size() < 10) {
++                throw new IOException("This font has no emoji. Import it as a text font instead");
++            }
++            int face = info.maps(0x1F600) ? 0x1F600 : emoji.get(emoji.size() / 2);
++            sample = new String(Character.toChars(face));
++        } else {
++            if (info.letterCount(20) < 20) {
++                throw new IOException("This font has no letters. Import it as an emoji font instead");
++            }
++            sample = info.maps('A') ? "Ag" : null;
++        }
++        Typeface typeface;
++        try {
++            typeface = Build.VERSION.SDK_INT >= 26
++                    ? new Typeface.Builder(file).build() : Typeface.createFromFile(file);
++        } catch (RuntimeException e) {
++            typeface = null;
++        }
++        if (typeface == null) {
++            throw new IOException("Android could not load this font");
++        }
++        if (sample != null && !draws(typeface, sample)) {
++            throw new IOException("Android cannot draw this font's glyph format");
++        }
++        return new Loaded(typeface, info);
++    }
++
++    private static boolean draws(Typeface typeface, String sample) {
++        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++        paint.setTypeface(typeface);
++        paint.setTextSize(64);
++        Bitmap bitmap = Bitmap.createBitmap(192, 128, Bitmap.Config.ARGB_8888);
++        new Canvas(bitmap).drawText(sample, 8, 90, paint);
++        int[] pixels = new int[192 * 128];
++        bitmap.getPixels(pixels, 0, 192, 0, 0, 192, 128);
++        bitmap.recycle();
++        for (int pixel : pixels) {
++            if ((pixel >>> 24) != 0) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Selects a font, or the default when {@code font} is null. */
++    static synchronized void select(Context context, Kind kind, File font) throws IOException {
++        if (font != null) {
++            verify(kind, font);
++        }
++        prefs(context).edit()
++                .putString("active_" + kind.id, font == null ? null : font.getName())
++                .remove("loading_" + kind.id)
++                .commit();
++        resolved[kind.ordinal()] = false;
++        cache[kind.ordinal()] = null;
++    }
++
++    static synchronized void remove(Context context, Kind kind, File font) throws IOException {
++        if (font.getName().equals(activeName(context, kind))) {
++            select(context, kind, null);
++        }
++        if (!font.delete()) {
++            throw new IOException("Could not remove the font");
++        }
++    }
++
++    /**
++     * The active font, or null for the default. A "loading" marker is written first: if a
++     * native font crash kills the process, the next start reverts to the default.
++     */
++    static synchronized Loaded active(Context context, Kind kind) {
++        int slot = kind.ordinal();
++        if (resolved[slot]) {
++            return cache[slot];
++        }
++        resolved[slot] = true;
++        cache[slot] = null;
++        try {
++            String name = activeName(context, kind);
++            if (name == null) {
++                return null;
++            }
++            SharedPreferences prefs = prefs(context);
++            String marker = "loading_" + kind.id;
++            if (prefs.getBoolean(marker, false)) {
++                prefs.edit().remove("active_" + kind.id).remove(marker).commit();
++                return null;
++            }
++            prefs.edit().putBoolean(marker, true).commit();
++            try {
++                cache[slot] = verify(kind, new File(directory(context, kind), name));
++            } finally {
++                prefs.edit().remove(marker).commit();
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "Falling back to the default " + kind.id + " font", t);
++        }
++        return cache[slot];
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/EmojiSegmenter.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/EmojiSegmenter.java
+new file mode 100644
+index 0000000..476f93c
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/EmojiSegmenter.java
+@@ -0,0 +1,126 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Splits text into emoji clusters and everything else. Pure Java. */
++final class EmojiSegmenter {
++    private static final int ZWJ = 0x200D;
++    private static final int VS15 = 0xFE0E;
++    private static final int VS16 = 0xFE0F;
++    private static final int KEYCAP = 0x20E3;
++
++    /** BMP code points that are drawn as emoji without a variation selector (inclusive pairs). */
++    private static final int[] BMP_PRESENTATION = {
++            0x231A, 0x231B, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE,
++            0x2614, 0x2615, 0x2648, 0x2653, 0x267F, 0x267F, 0x2693, 0x2693, 0x26A1, 0x26A1,
++            0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4, 0x26C5, 0x26CE, 0x26CE, 0x26D4, 0x26D4,
++            0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5, 0x26FA, 0x26FA, 0x26FD, 0x26FD,
++            0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728, 0x274C, 0x274C, 0x274E, 0x274E,
++            0x2753, 0x2755, 0x2757, 0x2757, 0x2795, 0x2797, 0x27B0, 0x27B0, 0x27BF, 0x27BF,
++            0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55};
++
++    private EmojiSegmenter() {
++    }
++
++    static boolean isPictograph(int cp) {
++        if (cp >= 0x1F000 && cp <= 0x1FAFF) {
++            return true;
++        }
++        for (int i = 0; i < BMP_PRESENTATION.length; i += 2) {
++            if (cp >= BMP_PRESENTATION[i] && cp <= BMP_PRESENTATION[i + 1]) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Returns the end index of the emoji cluster starting at {@code start}, or {@code start}. */
++    static int clusterEnd(CharSequence text, int start) {
++        int length = text.length();
++        int cp = Character.codePointAt(text, start);
++        int i = start + Character.charCount(cp);
++        int next = i < length ? Character.codePointAt(text, i) : -1;
++
++        if (cp == '#' || cp == '*' || (cp >= '0' && cp <= '9')) {
++            int j = next == VS16 ? i + 1 : i;
++            return j < length && text.charAt(j) == KEYCAP ? j + 1 : start;
++        }
++        if (next == VS15) {
++            return start;
++        }
++        // Text-default symbols (©, ❤, ☺ ...) count only with an emoji selector or modifier.
++        boolean textDefault = cp == 0xA9 || cp == 0xAE || (cp >= 0x203C && cp <= 0x3299);
++        boolean selected = next == VS16 || (next >= 0x1F3FB && next <= 0x1F3FF);
++        if (!isPictograph(cp) && !(textDefault && selected)) {
++            return start;
++        }
++        if (isRegionalIndicator(cp)) {
++            return isRegionalIndicator(next) ? i + 2 : i;
++        }
++        while (i < length) {
++            int c = Character.codePointAt(text, i);
++            if (c == VS16 || c == KEYCAP || (c >= 0x1F3FB && c <= 0x1F3FF)
++                    || (c >= 0xE0020 && c <= 0xE007F)) {
++                i += Character.charCount(c);
++            } else if (c == ZWJ && i + 1 < length) {
++                i += 1 + Character.charCount(Character.codePointAt(text, i + 1));
++            } else {
++                break;
++            }
++        }
++        return i;
++    }
++
++    private static boolean isRegionalIndicator(int cp) {
++        return cp >= 0x1F1E6 && cp <= 0x1F1FF;
++    }
++
++    static List<String> clusters(CharSequence text) {
++        List<String> result = new ArrayList<String>();
++        for (int i = 0; i < text.length(); ) {
++            int end = clusterEnd(text, i);
++            if (end > i) {
++                result.add(text.subSequence(i, end).toString());
++                i = end;
++            } else {
++                i += Character.charCount(Character.codePointAt(text, i));
++            }
++        }
++        return result;
++    }
++
++    /** True if the text holds anything other than emoji and whitespace. */
++    static boolean hasPlainText(CharSequence text) {
++        for (int i = 0; i < text.length(); ) {
++            int end = clusterEnd(text, i);
++            if (end > i) {
++                i = end;
++                continue;
++            }
++            int cp = Character.codePointAt(text, i);
++            if (!Character.isWhitespace(cp)) {
++                return true;
++            }
++            i += Character.charCount(cp);
++        }
++        return false;
++    }
++
++    /** Whether a cluster joins several glyph-bearing code points and needs a ligature. */
++    static boolean isSequence(String cluster) {
++        int parts = 0;
++        for (int i = 0; i < cluster.length(); ) {
++            int cp = cluster.codePointAt(i);
++            if (cp != ZWJ && cp != VS16) {
++                parts++;
++            }
++            i += Character.charCount(cp);
++        }
++        return parts > 1;
++    }
++
++    static boolean isIgnorable(int cp) {
++        return cp == ZWJ || cp == VS15 || cp == VS16 || (cp >= 0xE0020 && cp <= 0xE007F);
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/FontFileInspector.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/FontFileInspector.java
+new file mode 100644
+index 0000000..cce2ffc
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/FontFileInspector.java
+@@ -0,0 +1,209 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import java.io.File;
++import java.io.IOException;
++import java.io.RandomAccessFile;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Validates an sfnt font (TTF, OTF, TTC) and reads which code points it maps.
++ * Every offset from the file is bounds-checked before use. Pure Java.
++ */
++final class FontFileInspector {
++    private static final int MAX_TABLES = 512;
++    private static final int MAX_CMAP_BYTES = 8 * 1024 * 1024;
++    private static final int MAX_GROUPS = 100_000;
++
++    static final class Info {
++        private final List<int[]> ranges;
++        final boolean colorBitmap;
++        final boolean colorLayers;
++        final boolean sbix;
++        final boolean svg;
++
++        private Info(List<int[]> ranges, Map<String, long[]> tables) {
++            this.ranges = ranges;
++            colorBitmap = tables.containsKey("CBDT") && tables.containsKey("CBLC");
++            colorLayers = tables.containsKey("COLR") && tables.containsKey("CPAL");
++            sbix = tables.containsKey("sbix");
++            svg = tables.containsKey("SVG ");
++        }
++
++        boolean maps(int codePoint) {
++            for (int[] range : ranges) {
++                if (codePoint >= range[0] && codePoint <= range[1]) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        /** Whether every visible code point of an emoji cluster is in the font. */
++        boolean covers(String cluster) {
++            for (int i = 0; i < cluster.length(); ) {
++                int cp = cluster.codePointAt(i);
++                if (!EmojiSegmenter.isIgnorable(cp) && !maps(cp)) {
++                    return false;
++                }
++                i += Character.charCount(cp);
++            }
++            return true;
++        }
++
++        List<Integer> mappedPictographs() {
++            List<Integer> result = new ArrayList<Integer>();
++            for (int[] range : ranges) {
++                for (int cp = range[0]; cp <= range[1]; cp++) {
++                    if (EmojiSegmenter.isPictograph(cp)) {
++                        result.add(cp);
++                    }
++                }
++            }
++            return result;
++        }
++
++        int letterCount(int stopAt) {
++            int count = 0;
++            for (int[] range : ranges) {
++                for (int cp = range[0]; cp <= range[1] && count < stopAt; cp++) {
++                    if (Character.isLetter(cp)) {
++                        count++;
++                    }
++                }
++            }
++            return count;
++        }
++    }
++
++    private FontFileInspector() {
++    }
++
++    /** @throws IOException with a message fit to show the user when the file is unusable. */
++    static Info inspect(File file) throws IOException {
++        try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
++            long length = in.length();
++            check(length >= 12, "File is too small to be a font");
++            long start = 0;
++            int tag = in.readInt();
++            if (tag == 0x74746366) { // ttcf: use the first face, as Android does by default
++                in.seek(12);
++                start = in.readInt() & 0xFFFFFFFFL;
++                check(start + 12 <= length, "Damaged font collection");
++                in.seek(start);
++                tag = in.readInt();
++            }
++            check(tag != 0x774F4646 && tag != 0x774F4632,
++                    "WOFF web fonts are not supported. Use a TTF or OTF file");
++            check(tag == 0x00010000 || tag == 0x4F54544F || tag == 0x74727565,
++                    "Not a TTF, OTF or TTC font");
++            int count = in.readUnsignedShort();
++            check(count > 0 && count <= MAX_TABLES && start + 12 + count * 16L <= length,
++                    "Damaged font table directory");
++            in.seek(start + 12);
++            Map<String, long[]> tables = new HashMap<String, long[]>();
++            byte[] name = new byte[4];
++            for (int i = 0; i < count; i++) {
++                in.readFully(name);
++                in.readInt(); // checksum
++                long offset = in.readInt() & 0xFFFFFFFFL;
++                long size = in.readInt() & 0xFFFFFFFFL;
++                check(offset + size <= length, "Font file is truncated");
++                tables.put(new String(name, "ISO-8859-1"), new long[]{offset, size});
++            }
++            check(tables.containsKey("cmap") && tables.containsKey("head")
++                    && tables.containsKey("hmtx"), "Font is missing required tables");
++            long[] cmap = tables.get("cmap");
++            check(cmap[1] >= 4 && cmap[1] <= MAX_CMAP_BYTES, "Invalid character map");
++            byte[] data = new byte[(int) cmap[1]];
++            in.seek(cmap[0]);
++            in.readFully(data);
++            List<int[]> ranges = readCmap(data);
++            check(!ranges.isEmpty(), "Font has no usable Unicode character map");
++            return new Info(ranges, tables);
++        } catch (IndexOutOfBoundsException e) {
++            throw new IOException("Damaged character map");
++        }
++    }
++
++    private static List<int[]> readCmap(byte[] d) throws IOException {
++        int count = u16(d, 2);
++        int best = -1;
++        int bestRank = 0;
++        for (int i = 0; i < count; i++) {
++            int record = 4 + i * 8;
++            int platform = u16(d, record);
++            int encoding = u16(d, record + 2);
++            int offset = (int) u32(d, record + 4);
++            if (platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10))) {
++                continue;
++            }
++            int format = u16(d, offset);
++            int rank = format == 12 ? 3 : format == 4 ? 2 : format == 6 ? 1 : 0;
++            if (rank > bestRank) {
++                bestRank = rank;
++                best = offset;
++            }
++        }
++        List<int[]> ranges = new ArrayList<int[]>();
++        if (best < 0) {
++            return ranges;
++        }
++        int format = u16(d, best);
++        if (format == 12) {
++            long groups = u32(d, best + 12);
++            check(groups <= MAX_GROUPS, "Character map is too large");
++            for (int i = 0; i < groups; i++) {
++                int group = best + 16 + i * 12;
++                addRange(ranges, u32(d, group), u32(d, group + 4));
++            }
++        } else if (format == 4) {
++            // Segment bounds only; a segment may contain a few unmapped holes.
++            int segments = u16(d, best + 6) / 2;
++            for (int i = 0; i < segments; i++) {
++                int end = u16(d, best + 14 + i * 2);
++                int first = u16(d, best + 16 + segments * 2 + i * 2);
++                if (first != 0xFFFF) {
++                    addRange(ranges, first, end);
++                }
++            }
++        } else {
++            int first = u16(d, best + 6);
++            int entries = u16(d, best + 8);
++            if (entries > 0) {
++                addRange(ranges, first, first + entries - 1);
++            }
++        }
++        return ranges;
++    }
++
++    private static void addRange(List<int[]> ranges, long first, long last) throws IOException {
++        check(first <= last && last <= 0x10FFFF, "Invalid character map range");
++        if (!ranges.isEmpty()) {
++            int[] previous = ranges.get(ranges.size() - 1);
++            // Ranges must ascend, which also bounds the total work done over them.
++            check(first > previous[1], "Character map is out of order");
++            if (first == previous[1] + 1L) {
++                previous[1] = (int) last;
++                return;
++            }
++        }
++        ranges.add(new int[]{(int) first, (int) last});
++    }
++
++    private static int u16(byte[] d, int at) {
++        return ((d[at] & 0xFF) << 8) | (d[at + 1] & 0xFF);
++    }
++
++    private static long u32(byte[] d, int at) {
++        return ((long) u16(d, at) << 16) | u16(d, at + 2);
++    }
++
++    private static void check(boolean condition, String message) throws IOException {
++        if (!condition) {
++            throw new IOException(message);
++        }
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime.java
+new file mode 100644
+index 0000000..6a48df8
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime.java
+@@ -0,0 +1,153 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import android.content.Context;
++import android.graphics.Typeface;
++import android.text.TextPaint;
++import android.util.Log;
++import android.widget.TextView;
++
++import java.util.List;
++import java.util.Map;
++import java.util.WeakHashMap;
++
++/** Entry points called from patched Gboard bytecode. None of them may throw. */
++public final class GboardCustomFontRuntime {
++    private static final String TAG = "PixelBoardFonts";
++
++    /** The typeface Gboard itself asked for, per view, so the default can be restored. */
++    private static final Map<TextView, Typeface> originals = new WeakHashMap<TextView, Typeface>();
++    private static final ThreadLocal<Boolean> applying = new ThreadLocal<Boolean>();
++
++    private GboardCustomFontRuntime() {
++    }
++
++    /**
++     * Emoji bitmap renderer hook. Returns the text to lay out. For an emoji the imported
++     * font supports, sets its typeface and drops EmojiCompat spans, which would override it.
++     * The characters themselves never change, so what is committed stays standard Unicode.
++     */
++    public static CharSequence prepareEmojiText(CharSequence text, TextPaint paint) {
++        try {
++            Context context = appContext();
++            if (context == null || text == null || paint == null) {
++                return text;
++            }
++            CustomFontStore.Loaded emoji =
++                    CustomFontStore.active(context, CustomFontStore.Kind.EMOJI);
++            if (emoji == null) {
++                return text;
++            }
++            String plain = text.toString();
++            if (plain.isEmpty() || EmojiSegmenter.hasPlainText(plain)) {
++                return text;
++            }
++            Typeface previous = paint.getTypeface();
++            paint.setTypeface(emoji.typeface);
++            if (rendersAll(emoji, plain, paint)) {
++                return plain;
++            }
++            paint.setTypeface(previous);
++        } catch (Throwable t) {
++            Log.w(TAG, "Emoji font not applied", t);
++        }
++        return text;
++    }
++
++    private static boolean rendersAll(CustomFontStore.Loaded emoji, String text, TextPaint paint) {
++        List<String> clusters = EmojiSegmenter.clusters(text);
++        for (String cluster : clusters) {
++            if (!emoji.info.covers(cluster)) {
++                return false;
++            }
++            // A sequence without a ligature draws as separate glyphs, about twice as wide.
++            if (EmojiSegmenter.isSequence(cluster)
++                    && paint.measureText(cluster) > paint.getTextSize() * 1.8f) {
++                return false;
++            }
++        }
++        return !clusters.isEmpty();
++    }
++
++    /** setTypeface hook for keyboard labels. */
++    public static Typeface resolveTypeface(TextView view, Typeface requested) {
++        try {
++            if (view == null || applying.get() != null) {
++                return requested;
++            }
++            synchronized (originals) {
++                originals.put(view, requested);
++            }
++            return choose(view, view.getText(), requested);
++        } catch (Throwable t) {
++            Log.w(TAG, "Text font not applied", t);
++            return requested;
++        }
++    }
++
++    /** setText hook for keyboard labels, candidates and key popups. */
++    public static void onLabelText(TextView view, CharSequence text) {
++        try {
++            if (view == null || applying.get() != null) {
++                return;
++            }
++            Typeface original;
++            synchronized (originals) {
++                if (!originals.containsKey(view)) {
++                    originals.put(view, view.getTypeface());
++                }
++                original = originals.get(view);
++            }
++            Typeface target = choose(view, text, original);
++            if (target != view.getTypeface()) {
++                applying.set(Boolean.TRUE);
++                try {
++                    view.setTypeface(target);
++                } finally {
++                    applying.remove();
++                }
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "Label font not applied", t);
++        }
++    }
++
++    private static Typeface choose(TextView view, CharSequence text, Typeface original) {
++        Context context = view.getContext();
++        if (context == null || text == null || text.length() == 0) {
++            return original;
++        }
++        List<String> clusters = EmojiSegmenter.clusters(text);
++        if (!clusters.isEmpty() && !EmojiSegmenter.hasPlainText(text)) {
++            CustomFontStore.Loaded emoji =
++                    CustomFontStore.active(context, CustomFontStore.Kind.EMOJI);
++            if (emoji == null) {
++                return original;
++            }
++            TextPaint probe = new TextPaint(view.getPaint());
++            probe.setTypeface(emoji.typeface);
++            return rendersAll(emoji, text.toString(), probe) ? emoji.typeface : original;
++        }
++        CustomFontStore.Loaded font = CustomFontStore.active(context, CustomFontStore.Kind.TEXT);
++        if (font == null) {
++            return original;
++        }
++        // Mixed label: skip the text font if it would take over any of the emoji in it.
++        for (String cluster : clusters) {
++            if (font.info.maps(cluster.codePointAt(0))) {
++                return original;
++            }
++        }
++        int style = original == null ? Typeface.NORMAL : original.getStyle();
++        return Typeface.create(font.typeface, style);
++    }
++
++    private static Context appContext() {
++        try {
++            Object app = Class.forName("android.app.ActivityThread")
++                    .getMethod("currentApplication").invoke(null);
++            return app instanceof Context ? (Context) app : null;
++        } catch (Throwable t) {
++            return null;
++        }
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsActivity.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsActivity.java
+new file mode 100644
+index 0000000..11481bc
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsActivity.java
+@@ -0,0 +1,273 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.Intent;
++import android.content.res.Configuration;
++import android.database.Cursor;
++import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Bundle;
++import android.os.Process;
++import android.provider.OpenableColumns;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.Button;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import com.akshaykadam.pixelboard.extension.R;
++import com.akshaykadam.pixelboard.extension.settings.GboardSettingsText;
++
++import java.io.File;
++import java.io.InputStream;
++import java.util.List;
++
++/** Custom Fonts screen: two independent lists, one for emoji fonts and one for text fonts. */
++public final class GboardCustomFontsActivity extends Activity {
++    private static final int REQUEST_EMOJI = 4101;
++    private static final int REQUEST_TEXT = 4102;
++    private static final String EMOJI_SAMPLE =
++            "\uD83D\uDE00 \uD83D\uDE02 \uD83D\uDE0D \uD83D\uDC4D\uD83C\uDFFD "
++            + "\uD83D\uDC69\u200D\uD83D\uDCBB \uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67 "
++            + "\uD83C\uDDEE\uD83C\uDDF3 \u2764\uFE0F";
++    private static final String TEXT_SAMPLE =
++            "The quick brown fox jumps over the lazy dog\nABCDEFG abcdefg 0123456789";
++    private static final int PREVIEW_LIMIT = 1500;
++
++    private int foreground;
++    private int secondary;
++    private int background;
++    private int card;
++    private int accent;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        boolean night = (getResources().getConfiguration().uiMode
++                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
++        foreground = night ? 0xFFE3E3E3 : 0xFF1F1F1F;
++        secondary = night ? 0xFFC4C7C5 : 0xFF444746;
++        background = night ? 0xFF131314 : 0xFFF8FAFD;
++        card = night ? 0xFF1E1F20 : 0xFFFFFFFF;
++        accent = night ? 0xFFA8C7FA : 0xFF0B57D0;
++        if (Build.VERSION.SDK_INT >= 31) {
++            accent = getColor(night ? android.R.color.system_accent1_200
++                    : android.R.color.system_accent1_600);
++        }
++        setTitle(text(R.string.gboard_patches_fonts_title));
++        render();
++    }
++
++    private String text(int id) {
++        return GboardSettingsText.get(this, id);
++    }
++
++    private void render() {
++        LinearLayout root = new LinearLayout(this);
++        root.setOrientation(LinearLayout.VERTICAL);
++        root.setPadding(dp(16), dp(16), dp(16), dp(32));
++        root.addView(label(text(R.string.gboard_patches_fonts_title), 28, foreground));
++        section(root, CustomFontStore.Kind.EMOJI);
++        section(root, CustomFontStore.Kind.TEXT);
++        root.addView(label(text(R.string.gboard_patches_fonts_limits), 13, secondary));
++        root.addView(button(text(R.string.gboard_patches_fonts_restart), v -> {
++            finishAffinity();
++            Process.killProcess(Process.myPid());
++        }));
++        ScrollView scroll = new ScrollView(this);
++        scroll.setBackgroundColor(background);
++        scroll.setFitsSystemWindows(true);
++        scroll.addView(root);
++        setContentView(scroll);
++    }
++
++    private void section(LinearLayout root, CustomFontStore.Kind kind) {
++        boolean emoji = kind == CustomFontStore.Kind.EMOJI;
++        TextView header = label(text(emoji ? R.string.gboard_patches_fonts_emoji_header
++                : R.string.gboard_patches_fonts_text_header), 16, accent);
++        header.setPadding(0, dp(24), 0, dp(4));
++        root.addView(header);
++        root.addView(button(text(emoji ? R.string.gboard_patches_fonts_import_emoji
++                : R.string.gboard_patches_fonts_import_text), v -> pick(kind)));
++        String active = CustomFontStore.activeName(this, kind);
++        fontCard(root, kind, null, active == null);
++        for (File font : CustomFontStore.list(this, kind)) {
++            fontCard(root, kind, font, font.getName().equals(active));
++        }
++    }
++
++    private void fontCard(LinearLayout root, CustomFontStore.Kind kind, File font,
++            boolean isActive) {
++        boolean emoji = kind == CustomFontStore.Kind.EMOJI;
++        LinearLayout box = new LinearLayout(this);
++        box.setOrientation(LinearLayout.VERTICAL);
++        box.setPadding(dp(16), dp(12), dp(16), dp(8));
++        GradientDrawable shape = new GradientDrawable();
++        shape.setColor(card);
++        shape.setCornerRadius(dp(20));
++        if (isActive) {
++            shape.setStroke(dp(2), accent);
++        }
++        box.setBackground(shape);
++
++        String name = font != null ? CustomFontStore.displayName(font)
++                : text(emoji ? R.string.gboard_patches_fonts_default_emoji
++                        : R.string.gboard_patches_fonts_default_text);
++        box.addView(label(isActive
++                ? name + "  \u2022  " + text(R.string.gboard_patches_fonts_active) : name,
++                16, foreground));
++
++        CustomFontStore.Loaded loaded = null;
++        if (font != null) {
++            try {
++                loaded = CustomFontStore.verify(kind, font);
++            } catch (Throwable t) {
++                box.addView(label(String.valueOf(t.getMessage()), 13, secondary));
++            }
++        }
++        if (font == null || loaded != null) {
++            TextView sample = label(emoji ? EMOJI_SAMPLE : TEXT_SAMPLE, emoji ? 26 : 18,
++                    foreground);
++            if (loaded != null) {
++                sample.setTypeface(loaded.typeface);
++            }
++            box.addView(sample);
++        }
++
++        LinearLayout actions = new LinearLayout(this);
++        if (!isActive && (font == null || loaded != null)) {
++            actions.addView(button(text(R.string.gboard_patches_fonts_use),
++                    v -> apply(kind, font, false)));
++        }
++        if (emoji && loaded != null) {
++            CustomFontStore.Loaded preview = loaded;
++            actions.addView(button(text(R.string.gboard_patches_fonts_preview),
++                    v -> previewSet(name, preview)));
++        }
++        if (font != null) {
++            actions.addView(button(text(R.string.gboard_patches_fonts_remove),
++                    v -> apply(kind, font, true)));
++        }
++        box.addView(actions);
++        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
++        params.topMargin = dp(8);
++        root.addView(box, params);
++    }
++
++    private void previewSet(String name, CustomFontStore.Loaded loaded) {
++        List<Integer> emoji = loaded.info.mappedPictographs();
++        StringBuilder glyphs = new StringBuilder();
++        for (int i = 0; i < Math.min(emoji.size(), PREVIEW_LIMIT); i++) {
++            glyphs.appendCodePoint(emoji.get(i)).append(' ');
++        }
++        TextView grid = label(glyphs.toString(), 26, foreground);
++        grid.setTypeface(loaded.typeface);
++        grid.setPadding(dp(20), dp(12), dp(20), dp(12));
++        ScrollView scroll = new ScrollView(this);
++        scroll.setBackgroundColor(card);
++        scroll.addView(grid);
++        new AlertDialog.Builder(this)
++                .setTitle(name + " (" + emoji.size() + ")")
++                .setView(scroll)
++                .setPositiveButton(android.R.string.ok, null)
++                .show();
++    }
++
++    private void apply(CustomFontStore.Kind kind, File font, boolean remove) {
++        try {
++            if (remove) {
++                CustomFontStore.remove(this, kind, font);
++            } else {
++                CustomFontStore.select(this, kind, font);
++            }
++        } catch (Throwable t) {
++            toast(String.valueOf(t.getMessage()));
++        }
++        render();
++    }
++
++    private void pick(CustomFontStore.Kind kind) {
++        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
++                .addCategory(Intent.CATEGORY_OPENABLE)
++                .setType("*/*");
++        try {
++            startActivityForResult(intent,
++                    kind == CustomFontStore.Kind.EMOJI ? REQUEST_EMOJI : REQUEST_TEXT);
++        } catch (Throwable t) {
++            toast(String.valueOf(t.getMessage()));
++        }
++    }
++
++    @Override
++    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (resultCode != RESULT_OK || data == null || data.getData() == null
++                || (requestCode != REQUEST_EMOJI && requestCode != REQUEST_TEXT)) {
++            return;
++        }
++        CustomFontStore.Kind kind = requestCode == REQUEST_EMOJI
++                ? CustomFontStore.Kind.EMOJI : CustomFontStore.Kind.TEXT;
++        Uri uri = data.getData();
++        toast(text(R.string.gboard_patches_fonts_importing));
++        new Thread(() -> {
++            String error = null;
++            try (InputStream in = getContentResolver().openInputStream(uri)) {
++                if (in == null) {
++                    throw new java.io.IOException("Unable to open the file");
++                }
++                CustomFontStore.importFont(getApplicationContext(), kind, in, fileName(uri));
++            } catch (Throwable t) {
++                error = String.valueOf(t.getMessage());
++            }
++            String message = error;
++            runOnUiThread(() -> {
++                if (message != null) {
++                    toast(message);
++                }
++                if (!isFinishing() && !isDestroyed()) {
++                    render();
++                }
++            });
++        }, "pixelboard-font-import").start();
++    }
++
++    private String fileName(Uri uri) {
++        try (Cursor cursor = getContentResolver().query(
++                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
++            return cursor != null && cursor.moveToFirst() ? cursor.getString(0) : null;
++        }
++    }
++
++    private TextView label(String value, int sp, int color) {
++        TextView view = new TextView(this);
++        view.setText(value);
++        view.setTextSize(sp);
++        view.setTextColor(color);
++        view.setTypeface(Typeface.DEFAULT);
++        view.setPadding(0, dp(4), 0, dp(4));
++        return view;
++    }
++
++    private Button button(String value, View.OnClickListener listener) {
++        Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
++        button.setText(value);
++        button.setAllCaps(false);
++        button.setTextColor(accent);
++        button.setOnClickListener(listener);
++        return button;
++    }
++
++    private void toast(String message) {
++        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
++    }
++
++    private int dp(int value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java
+new file mode 100644
+index 0000000..7ec822a
+--- /dev/null
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/fonts/GboardCustomFontsSettingsFeature.java
+@@ -0,0 +1,48 @@
++package com.akshaykadam.pixelboard.extension.fonts;
++
++import android.content.Context;
++import android.content.Intent;
++
++import com.akshaykadam.pixelboard.extension.R;
++import com.akshaykadam.pixelboard.extension.settings.GboardPatchesSettingsContract;
++import com.akshaykadam.pixelboard.extension.settings.GboardSettingsText;
++
++import java.util.Collections;
++
++/** The "Custom Fonts" row in PixelBoard settings. */
++public final class GboardCustomFontsSettingsFeature
++        implements GboardPatchesSettingsContract.Feature {
++    private final String title;
++    private final String summary;
++    private final String badge;
++
++    public GboardCustomFontsSettingsFeature(Context context) {
++        title = GboardSettingsText.get(context, R.string.gboard_patches_fonts_title);
++        summary = GboardSettingsText.get(context, R.string.gboard_patches_fonts_summary);
++        badge = GboardSettingsText.get(context, R.string.gboard_patches_header_badge);
++    }
++
++    @Override
++    public String getEntryTitle() {
++        return title;
++    }
++
++    @Override
++    public String getEntrySummary() {
++        return summary;
++    }
++
++    @Override
++    public void openRootEntry(GboardPatchesSettingsContract.FeatureHost host) {
++        Context context = host.getContext();
++        context.startActivity(new Intent(context, GboardCustomFontsActivity.class)
++                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
++    }
++
++    @Override
++    public GboardPatchesSettingsContract.Screen buildScreen(
++            GboardPatchesSettingsContract.FeatureHost host) {
++        return new GboardPatchesSettingsContract.Screen(title, badge, title, summary,
++                Collections.emptyList(), Collections.emptyList());
++    }
++}
+diff --git a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
+index 8611b20..304d65f 100644
+--- a/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
++++ b/pixelboard-patches/extensions/extension/src/main/java/com/akshaykadam/pixelboard/extension/settings/GboardPatchesSettingsFeatureRegistry.java
+@@ -14,6 +14,7 @@ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.List;
+ 
++import com.akshaykadam.pixelboard.extension.fonts.GboardCustomFontsSettingsFeature;
+ import com.akshaykadam.pixelboard.extension.keyboard.GboardAiVoiceSettingsGroupFeature;
+ import com.akshaykadam.pixelboard.extension.updater.PixelBoardUpdateFeature;
+ 
+@@ -27,6 +28,7 @@ public final class GboardPatchesSettingsFeatureRegistry {
+         List<GboardPatchesSettingsContract.Feature> features =
+                 new ArrayList<GboardPatchesSettingsContract.Feature>();
+         addIfAvailable(context, features, new GboardAiVoiceSettingsGroupFeature(context));
++        addIfAvailable(context, features, new GboardCustomFontsSettingsFeature(context));
+         addIfAvailable(context, features, new PixelBoardUpdateFeature(context));
+         return Collections.unmodifiableList(features);
+     }
+diff --git a/pixelboard-patches/extensions/extension/src/main/settings-text/gboard_settings_text.xml b/pixelboard-patches/extensions/extension/src/main/settings-text/gboard_settings_text.xml
+index 7585c29..d915918 100644
+--- a/pixelboard-patches/extensions/extension/src/main/settings-text/gboard_settings_text.xml
++++ b/pixelboard-patches/extensions/extension/src/main/settings-text/gboard_settings_text.xml
+@@ -3014,4 +3014,49 @@
+         <translation locale="th">นำเข้าไม่สำเร็จ: %1$s</translation>
+         <translation locale="uk">Помилка імпорту: %1$s</translation>
+     </string>
++    <string name="gboard_patches_fonts_title">
++        <translation locale="en">Custom Fonts</translation>
++    </string>
++    <string name="gboard_patches_fonts_summary">
++        <translation locale="en">Use your own emoji and text fonts in the keyboard</translation>
++    </string>
++    <string name="gboard_patches_fonts_emoji_header">
++        <translation locale="en">Custom Emoji Fonts</translation>
++    </string>
++    <string name="gboard_patches_fonts_text_header">
++        <translation locale="en">Custom Text Fonts</translation>
++    </string>
++    <string name="gboard_patches_fonts_import_emoji">
++        <translation locale="en">Import Emoji Font</translation>
++    </string>
++    <string name="gboard_patches_fonts_import_text">
++        <translation locale="en">Import Text Font</translation>
++    </string>
++    <string name="gboard_patches_fonts_default_emoji">
++        <translation locale="en">Default emojis</translation>
++    </string>
++    <string name="gboard_patches_fonts_default_text">
++        <translation locale="en">Default font</translation>
++    </string>
++    <string name="gboard_patches_fonts_active">
++        <translation locale="en">Active</translation>
++    </string>
++    <string name="gboard_patches_fonts_use">
++        <translation locale="en">Use</translation>
++    </string>
++    <string name="gboard_patches_fonts_preview">
++        <translation locale="en">Preview set</translation>
++    </string>
++    <string name="gboard_patches_fonts_remove">
++        <translation locale="en">Remove</translation>
++    </string>
++    <string name="gboard_patches_fonts_importing">
++        <translation locale="en">Checking font…</translation>
++    </string>
++    <string name="gboard_patches_fonts_restart">
++        <translation locale="en">Restart keyboard to apply</translation>
++    </string>
++    <string name="gboard_patches_fonts_limits">
++        <translation locale="en">Fonts change only what this keyboard draws. Other apps show emoji and text with their own fonts. Emoji or characters missing from a font use the default.</translation>
++    </string>
+ </settings-text>
+diff --git a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/fonts/GboardCustomFontPatch.kt b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/fonts/GboardCustomFontPatch.kt
+new file mode 100644
+index 0000000..a1a2d10
+--- /dev/null
++++ b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/features/fonts/GboardCustomFontPatch.kt
+@@ -0,0 +1,68 @@
++package com.akshaykadam.pixelboard.patches.gboard.features.fonts
++
++import com.akshaykadam.pixelboard.patches.gboard.shared.gboardPatchesExtensionCarrierPatch
++import com.akshaykadam.pixelboard.patches.gboard.shared.runtimeabi.RuntimeCallEmitter
++import com.akshaykadam.pixelboard.patches.gboard.shared.runtimeabi.RuntimeCallId
++import com.akshaykadam.pixelboard.patches.shared.Constants.COMPATIBILITY_GBOARD
++import com.akshaykadam.pixelboard.patches.shared.addInstructions
++import com.akshaykadam.pixelboard.patches.shared.bytecodePatch
++
++private const val EMOJI_VIEW_TYPE =
++    "Lcom/google/android/libraries/inputmethod/emoji/view/EmojiView;"
++private const val LABEL_VIEW_TYPE =
++    "Lcom/google/android/libraries/inputmethod/widgets/text/AutoCenterScaleTextView;"
++
++internal val gboardCustomFontPatch = bytecodePatch(
++    description = "Apply user-imported emoji and text fonts to the keyboard.",
++) {
++    compatibleWith(COMPATIBILITY_GBOARD)
++    dependsOn(gboardPatchesExtensionCarrierPatch)
++
++    execute {
++        // The renderer's class name is obfuscated, so find it through EmojiView's fields.
++        val emojiView = checkNotNull(mutableClassDefByOrNull(EMOJI_VIEW_TYPE)) {
++            "Custom fonts: EmojiView not found"
++        }
++        val layoutBuilders = emojiView.instanceFields
++            .map { it.type }
++            .distinct()
++            .mapNotNull { mutableClassDefByOrNull(it) }
++            .flatMap { it.methods }
++            .filter { method ->
++                method.parameterTypes.map { it.toString() } ==
++                    listOf("Ljava/lang/CharSequence;", "Landroid/text/TextPaint;") &&
++                    method.returnType == "Landroid/text/StaticLayout;"
++            }
++        check(layoutBuilders.size == 1) {
++            "Custom fonts: expected one emoji layout builder, found ${layoutBuilders.size}"
++        }
++        layoutBuilders.single().addInstructions(
++            0,
++            """
++                ${RuntimeCallEmitter.invoke(RuntimeCallId.CUSTOM_FONT_PREPARE_EMOJI_TEXT, "p0, p1")}
++                move-result-object p0
++            """.trimIndent(),
++        )
++
++        val labelView = checkNotNull(mutableClassDefByOrNull(LABEL_VIEW_TYPE)) {
++            "Custom fonts: keyboard label view not found"
++        }
++        labelView.methods.single {
++            it.name == "setTypeface" &&
++                it.parameterTypes.map { type -> type.toString() } ==
++                listOf("Landroid/graphics/Typeface;")
++        }.addInstructions(
++            0,
++            """
++                ${RuntimeCallEmitter.invoke(RuntimeCallId.CUSTOM_FONT_RESOLVE_TYPEFACE, "p0, p1")}
++                move-result-object p1
++            """.trimIndent(),
++        )
++        labelView.methods.single {
++            it.name == "setText" && it.parameterTypes.size == 2
++        }.addInstructions(
++            0,
++            RuntimeCallEmitter.invoke(RuntimeCallId.CUSTOM_FONT_ON_LABEL_TEXT, "p0, p1"),
++        )
++    }
++}
+diff --git a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/GboardPatchesSettingsPatch.kt b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/GboardPatchesSettingsPatch.kt
+index e00d404..efe9e8b 100644
+--- a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/GboardPatchesSettingsPatch.kt
++++ b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/GboardPatchesSettingsPatch.kt
+@@ -37,6 +37,7 @@ import com.akshaykadam.pixelboard.patches.gboard.features.keyboard.gboardExpress
+ import com.akshaykadam.pixelboard.patches.gboard.features.keyboard.gboardKeyboardSymbolKeyLabelPatch
+ import com.akshaykadam.pixelboard.patches.gboard.features.keyboard.gboardKeyboardHapticPatch
+ import com.akshaykadam.pixelboard.patches.gboard.features.keyboard.gboardKeyboardSelectionCapsPatch
++import com.akshaykadam.pixelboard.patches.gboard.features.fonts.gboardCustomFontPatch
+ import com.akshaykadam.pixelboard.patches.gboard.features.keyboard.gboardKeyboardPopupGuardPatch
+ import com.akshaykadam.pixelboard.patches.gboard.features.launchericon.gboardLauncherIconVisibilityPatch
+ import com.akshaykadam.pixelboard.patches.gboard.features.language.gboardLanguageCycleDedupePatch
+@@ -78,6 +79,7 @@ internal val gboardPatchesSettingsPatch = resourcePatch(
+         gboardSharePixelBoardApkPatch,
+         gboardTranslateLimitPatch,
+         gboardCustomThemePatch,
++        gboardCustomFontPatch,
+         gboardUndoUnlimitedPatch,
+     )
+ 
+@@ -260,6 +262,17 @@ internal fun applyGboardPatchesSettings(
+         customThemesActivity.appendChild(intentFilter)
+     }
+ 
++    val customFontsActivity = application.childElements("activity").firstOrNull {
++        it.androidAttribute("name") == GBOARD_CUSTOM_FONTS_ACTIVITY_CLASS
++    } ?: manifestDocument.createElement("activity").also { createdActivity ->
++        application.appendChild(createdActivity)
++    }
++    customFontsActivity.setAndroidAttribute("name", GBOARD_CUSTOM_FONTS_ACTIVITY_CLASS)
++    customFontsActivity.setAndroidAttribute("exported", "false")
++    if (!settingsTheme.isNullOrBlank()) {
++        customFontsActivity.setAndroidAttribute("theme", settingsTheme)
++    }
++
+     val provider = application.childElements("provider").firstOrNull {
+         it.getAttributeNS(ANDROID_NS, "name") == GBOARD_PATCHES_SETTINGS_PROVIDER_CLASS ||
+             it.getAttribute("android:name") == GBOARD_PATCHES_SETTINGS_PROVIDER_CLASS
+@@ -765,6 +778,8 @@ internal const val GBOARD_PATCHES_SETTINGS_ACTIVITY_CLASS =
+     "com.akshaykadam.pixelboard.extension.settings.GboardPatchesSettingsActivity"
+ internal const val GBOARD_CUSTOM_THEMES_ACTIVITY_CLASS =
+     "com.akshaykadam.pixelboard.extension.themes.GboardCustomThemesActivity"
++private const val GBOARD_CUSTOM_FONTS_ACTIVITY_CLASS =
++    "com.akshaykadam.pixelboard.extension.fonts.GboardCustomFontsActivity"
+ internal const val GBOARD_PATCHES_SETTINGS_PROVIDER_CLASS =
+     "com.akshaykadam.pixelboard.extension.settings.GboardPatchesSettingsProvider"
+ internal const val GBOARD_PATCHES_SETTINGS_PROVIDER_AUTHORITY_SUFFIX = ".gboard_patches"
+diff --git a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/runtimeabi/RuntimeAbi.kt b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/runtimeabi/RuntimeAbi.kt
+index 38d3759..06d3cf1 100644
+--- a/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/runtimeabi/RuntimeAbi.kt
++++ b/pixelboard-patches/patches/src/main/kotlin/com/akshaykadam/pixelboard/patches/gboard/shared/runtimeabi/RuntimeAbi.kt
+@@ -77,6 +77,9 @@ internal enum class RuntimeCallId(internal val encodedAbi: String) {
+     EMOJI_RUNTIME_RESOLVE_USE_CACHE("Lcom/akshaykadam/pixelboard/extension/emoji/GboardEmojiRuntime;->resolveUseCache(Z)Z"),
+     EMOJI_RUNTIME_RESOLVE_SHARES_QUERY("Lcom/akshaykadam/pixelboard/extension/emoji/GboardEmojiRuntime;->resolveEmojiSharesQuery(Ljava/lang/String;)Ljava/lang/String;"),
+     EMOJI_RUNTIME_RESOLVE_CATEGORY_TITLE("Lcom/akshaykadam/pixelboard/extension/emoji/GboardEmojiRuntime;->resolveCategoryTitle(Ljava/lang/String;)Ljava/lang/String;"),
++    CUSTOM_FONT_PREPARE_EMOJI_TEXT("Lcom/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime;->prepareEmojiText(Ljava/lang/CharSequence;Landroid/text/TextPaint;)Ljava/lang/CharSequence;"),
++    CUSTOM_FONT_RESOLVE_TYPEFACE("Lcom/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime;->resolveTypeface(Landroid/widget/TextView;Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"),
++    CUSTOM_FONT_ON_LABEL_TEXT("Lcom/akshaykadam/pixelboard/extension/fonts/GboardCustomFontRuntime;->onLabelText(Landroid/widget/TextView;Ljava/lang/CharSequence;)V"),
+     CUSTOM_THEME_ON_ACTIVITY_RESULT("Lcom/akshaykadam/pixelboard/extension/themes/GboardCustomThemeRuntime;->onActivityResult(Ljava/lang/Object;IILandroid/content/Intent;)Z"),
+     CUSTOM_THEME_FILTER_MY_THEMES_RECENTS("Lcom/akshaykadam/pixelboard/extension/themes/GboardCustomThemeRuntime;->filterMyThemesRecents(Ljava/util/List;)Ljava/util/List;"),
+     CUSTOM_THEME_ON_BIND_CARD("Lcom/akshaykadam/pixelboard/extension/themes/GboardCustomThemeRuntime;->onBindAddOrImportCard(Ljava/lang/Object;Landroid/view/View;)V"),
